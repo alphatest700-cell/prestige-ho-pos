@@ -100,7 +100,8 @@
     return { id: b.id, brand: b.brand, model: b.model, year: b.year, chassis_no: b.chassis_no, engine_no: b.engine_no,
              color: b.color || '', cost_price: b.cost_price, sales_price: b.sales_price, odometer: b.odometer || 0,
              import_batch_ref: b.import_batch_ref || '', pdi_job_card_no: b.pdi_job_card_no || '',
-             vendor_id: b.vendor_id, vendor: v ? v.name : '', status: b.status, pdi_status: b.pdi_status };
+             vendor_id: b.vendor_id, vendor: v ? v.name : '', status: b.status, pdi_status: b.pdi_status,
+             held_for: b.held_for || null, branch_dn: b.branch_dn || null, returned_from_branch: b.returned_from_branch || null };
   }
   const shared = (st, key, id) => st.share_log.some(l => l[key] === id && l.status === 'shared');
   function orderDict(st, o) {
@@ -166,8 +167,12 @@
   // =========================================================================
   on('GET', '/api/dashboard/stats', () => {
     const st = S(), count = s => st.inventory.filter(b => b.status === s).length;
+    const acct = (st.link.branch && st.link.branch.account) || {};
+    const soldThere = new Set((acct.sold || []).map(x => x.chassis_no));   // HO keeps them 'At Branch' after a branch sale
     return { total: st.inventory.length, available: count('Available'), reserved: count('Reserved'),
-             sold: count('Sold'), revenue: sumBy(st.sales_orders, o => o.net_amount) };
+             sold: count('Sold'), revenue: sumBy(st.sales_orders, o => o.net_amount),
+             at_branch: st.inventory.filter(b => b.status === 'At Branch' && !soldThere.has(b.chassis_no)).length,
+             branch_owes: Number(acct.owed) || 0 };
   });
   on('GET', '/api/dashboard/recent', () => {
     const st = S();
@@ -273,6 +278,14 @@
   }
   const newBike = (st, clean, extra = {}) =>
     insert(st, 'inventory', { purchase_order_id: null, ...clean, status: 'Available', created_at: now(), ...extra });
+  /** Sales, reservations and leasing take only 'Available' bikes (branch holds and dispatched bikes included). */
+  function needAvailable(bike, reservedMsg) {
+    if (bike.status === 'At Branch') fail('This vehicle is at the branch.');
+    if (bike.held_for) fail(`This vehicle is held for branch order ${bike.held_for}.`);
+    if (bike.status === 'Sold') fail('This vehicle is already sold.');
+    if (bike.status === 'Reserved') fail(reservedMsg);
+    if (bike.status !== 'Available') fail(`This vehicle is ${str(bike.status).toLowerCase()}.`);
+  }
 
   on('POST', '/api/inventory', (p, d) => tx(st => {
     const bike = newBike(st, validateBike(st, d));
@@ -280,8 +293,14 @@
   }));
   on('PUT', '/api/inventory/<iid>', ({ iid }, d) => tx(st => {
     const bike = need(get(st, 'inventory', iid));
-    Object.assign(bike, validateBike(st, d, bike));
-    if (has(d, 'status') && bike.status !== 'Sold') bike.status = d.status;
+    const clean = validateBike(st, d, bike);
+    // the branch link matches bikes by chassis no., so it is frozen once a bike is held for / sent to the branch
+    if ((bike.held_for || bike.status === 'At Branch') && (clean.chassis_no !== bike.chassis_no || clean.engine_no !== bike.engine_no))
+      fail('Chassis and engine numbers cannot change while the bike is held for or at the branch.');
+    Object.assign(bike, clean);
+    // status edits never touch sold, dispatched or branch-held bikes, and never make a bike 'At Branch'
+    if (has(d, 'status') && !['Sold', 'At Branch'].includes(bike.status) && !bike.held_for && d.status !== 'At Branch')
+      bike.status = d.status;
     return { message: 'Vehicle updated.' };
   }));
 
@@ -427,8 +446,7 @@
     catch (e) { fail('Invalid vehicle, customer, discount, or advance value.'); }
     const bike = get(st, 'inventory', invId);
     if (!bike) fail('Selected vehicle does not exist.');
-    if (bike.status === 'Sold') fail('This vehicle is already sold.');
-    if (bike.status === 'Reserved') fail('This vehicle is already reserved.');
+    needAvailable(bike, 'This vehicle is already reserved.');
     if (!get(st, 'customers', custId)) fail('Selected customer does not exist.');
     if (discount < 0 || advance < 0) fail('Discount and advance cannot be negative.');
     if (discount > bike.sales_price) fail('Discount cannot exceed the sales price.');
@@ -487,8 +505,7 @@
     if (discount < 0) fail('Discount cannot be negative.');
     const bike = get(st, 'inventory', invId);
     if (!bike) fail('Selected vehicle does not exist.');
-    if (bike.status === 'Sold') fail('This vehicle is already sold.');
-    if (bike.status === 'Reserved') fail('This vehicle is reserved — complete it from Reservations.');
+    needAvailable(bike, 'This vehicle is reserved — complete it from Reservations.');
     if (!get(st, 'customers', custId)) fail('Selected customer does not exist.');
     if (discount > bike.sales_price) fail('Discount cannot exceed the sales price.');
     let odo;
@@ -558,6 +575,7 @@
     let iid;
     try { iid = pyInt(q.get('inventory_id')); } catch (e) { fail('Bad request.'); }
     const bike = need(get(S(), 'inventory', iid));
+    needAvailable(bike, 'This vehicle is reserved.');
     const params = { leasing_company: str(q.get('leasing_company')).trim(), applicant: str(q.get('applicant')).trim(),
                      down_payment: q.get('down_payment') || 0, term_months: str(q.get('term_months')).trim(),
                      price: q.get('price') || bike.sales_price, notes: str(q.get('notes')).trim() };
@@ -619,5 +637,196 @@
   on('GET', '/api/share/log/reservation/<rid>', ({ rid }) =>
     S().share_log.filter(l => l.reservation_id === rid).sort(byIdDesc).map(shareLogDict));
 
-  globalThis.Server = { request, waNumber, round };
+  // =========================================================================
+  // BRANCH LINK (LINK_SPEC.md): ho.json <-> ehaliyagoda.json, the Branch screen, dispatch notes
+  // =========================================================================
+  const BRANCH_NAME = 'Prestige Bikes — Ehaliyagoda Branch';
+  const arr = x => (Array.isArray(x) ? x : []);
+  const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+  const byChassis = (st, ch) => st.inventory.find(b => b.chassis_no === ch);
+  const heldFor = (st, no) => st.inventory.filter(b => b.held_for === no);
+  function release(st, no) {
+    for (const b of heldFor(st, no)) { b.status = 'Available'; b.held_for = null; }
+  }
+  const nextDnNo = st => nextSeq(st, 'dispatch_notes', 'dn_no', `HO-DN-${year()}-`);
+  const bikeSnap = b => ({ ho_id: b.id, brand: b.brand, model: b.model, year: b.year, color: b.color || '',
+    chassis_no: b.chassis_no, engine_no: b.engine_no, sales_price: b.sales_price, pdi_status: b.pdi_status,
+    pdi_job_card_no: b.pdi_job_card_no || '', import_batch_ref: b.import_batch_ref || '', odometer: b.odometer || 0 });
+
+  function build() {
+    const st = S();
+    return {
+      v: 1, from: 'ho',
+      stock: st.inventory.filter(b => b.status === 'Available' || (b.status === 'Reserved' && b.held_for))
+        .sort((a, b) => a.id - b.id)
+        .map(b => ({ ho_id: b.id, brand: b.brand, model: b.model, year: b.year, color: b.color || '',
+                     chassis_no: b.chassis_no, engine_no: b.engine_no, sales_price: b.sales_price,
+                     pdi_status: b.pdi_status, odometer: b.odometer || 0, held_for: b.held_for || null })),
+      orders: Object.fromEntries(st.branch_orders.map(o =>
+        [o.order_no, { status: o.status, reason: o.reason || '', bikes: o.bikes, dn_no: o.dn_no || null }])),
+      dispatches: st.dispatch_notes.map(n => ({ dn_no: n.dn_no, order_no: n.order_no, date: n.date, bikes: n.bikes })),
+      returns_received: arr(st.link.returns_done),
+    };
+  }
+
+  /** Applies the branch file to st (a draft); returns notes. Deterministic, so the same file changes nothing twice. */
+  function applyBranch(st, f) {
+    const notes = [];
+    let fresh = 0;
+    for (const o of arr(f.orders)) {
+      if (!o || !txt(o.order_no)) continue;
+      const row = st.branch_orders.find(r => r.order_no === o.order_no);
+      if (!row) {
+        if (o.status !== 'Sent' && o.status !== 'Cancelled') continue;
+        const problems = [];
+        if (o.status === 'Sent') {
+          for (const l of arr(o.lines)) {
+            if (!l || typeof l !== 'object' || !txt(l.chassis_no)) continue;
+            const b = byChassis(st, l.chassis_no);
+            if (b && b.status === 'Available') { b.status = 'Reserved'; b.held_for = o.order_no; }
+            else if (!b) problems.push(`${l.chassis_no}: not in HO stock.`);
+            else if (b.held_for !== o.order_no)
+              problems.push(`${l.chassis_no}: ${b.held_for ? `held for ${b.held_for}` : str(b.status).toLowerCase()}.`);
+          }
+          fresh++;
+        }
+        insert(st, 'branch_orders', { order_no: o.order_no, kind: o.kind === 'customer' ? 'customer' : 'restock',
+          status: o.status === 'Sent' ? 'New' : 'Cancelled', date: str(o.date), lines: clone(arr(o.lines).filter(l => l && typeof l === 'object')),
+          customer: o.customer || null, advance: o.advance || null, notes: str(o.notes), problems, reason: '',
+          bikes: [], dn_no: null });
+      } else if (o.status === 'Cancelled' && ['New', 'Accepted'].includes(row.status)) {
+        row.status = 'Cancelled';
+        release(st, row.order_no);
+        notes.push(`Branch cancelled ${row.order_no}`);
+      }
+    }
+    if (fresh) notes.push(`${fresh} new branch order${fresh === 1 ? '' : 's'}`);
+    for (const dn of arr(f.received)) {
+      const row = st.branch_orders.find(r => r.dn_no === dn && r.status === 'Dispatched');
+      if (row) { row.status = 'Received'; notes.push(`Branch received ${dn}`); }
+    }
+    st.link.returns_done = arr(st.link.returns_done);
+    for (const r of arr(f.returns)) {
+      if (!r || !txt(r.note_no) || st.link.returns_done.includes(r.note_no)) continue;
+      let n = 0;
+      for (const ch of arr(r.chassis)) {
+        const b = byChassis(st, ch);
+        if (b && b.status === 'At Branch') { b.status = 'Available'; b.returned_from_branch = r.note_no; n++; }
+      }
+      st.link.returns_done.push(r.note_no);
+      notes.push(`Return ${r.note_no}: ${plural(n, 'bike')} back in stock`);
+    }
+    st.link.branch = { branch_name: txt(f.branch_name) || BRANCH_NAME, account: f.account || null,
+                       updated_at: f.updated_at || null };
+    return notes;
+  }
+
+  async function apply(f) {
+    if (!f || typeof f !== 'object' || f.from !== 'ehaliyagoda') throw new Error('ehaliyagoda.json is not a branch link file.');
+    const probe = clone(S());
+    const notes = applyBranch(probe, f);
+    if (JSON.stringify(probe) === JSON.stringify(S())) return [];
+    await tx(st => applyBranch(st, f));
+    return notes;
+  }
+
+  const branchOrderDict = (st, o) => {
+    const dn = o.dn_no ? st.dispatch_notes.find(n => n.dn_no === o.dn_no) : null;
+    return { id: o.id, order_no: o.order_no, kind: o.kind, status: o.status, date: ymdhm(o.date), lines: o.lines,
+             customer: o.customer, advance: o.advance, notes: o.notes || '', problems: o.problems || [],
+             reason: o.reason || '', bikes: o.bikes || [], dn_no: o.dn_no || null, dispatch_id: dn ? dn.id : null };
+  };
+  on('GET', '/api/branch/orders', () => { const st = S(); return [...st.branch_orders].sort(byIdDesc).map(o => branchOrderDict(st, o)); });
+
+  const same = (a, b) => str(a).trim().toLowerCase() === str(b).trim().toLowerCase();
+  const pyIntOr = (v, dflt) => { try { return pyInt(v); } catch (e) { return dflt; } };
+  on('POST', '/api/branch/orders/<id>/accept', ({ id }, d) => tx(st => {
+    const o = need(get(st, 'branch_orders', id));
+    if (o.status !== 'New') fail(`Order ${o.order_no} is ${o.status.toLowerCase()}.`);
+    const free = b => b.status === 'Available' || b.held_for === o.order_no;
+    const exact = [];
+    for (const l of o.lines.filter(l => txt(l.chassis_no))) {
+      const b = byChassis(st, l.chassis_no);
+      if (!b || !free(b)) fail(`${l.chassis_no} is no longer available. Reject the order.`);
+      exact.push(b);
+    }
+    let ids;
+    try { ids = arr(d.bikes).map(pyInt); } catch (e) { fail('Invalid bike selection.'); }
+    if (new Set(ids).size !== ids.length) fail('The same bike is picked twice.');
+    let pool = [];
+    for (const i of ids) {
+      const b = get(st, 'inventory', i);
+      if (!b) fail('Selected vehicle does not exist.');
+      if (exact.includes(b)) continue;
+      if (!free(b)) fail(`${b.chassis_no} is not available.`);
+      pool.push(b);
+    }
+    // model lines: colour matches first, then any bike of the same brand + model
+    const want = o.lines.filter(l => !txt(l.chassis_no)).map(l => ({ l, n: Math.max(pyIntOr(l.qty, 1), 1), got: [] }));
+    for (const colourMust of [true, false]) {
+      for (const w of want) {
+        while (w.got.length < w.n) {
+          const b = pool.find(b => same(b.brand, w.l.brand) && same(b.model, w.l.model) && (!colourMust || !txt(w.l.color) || same(b.color, w.l.color)));
+          if (!b) break;
+          w.got.push(b); pool = pool.filter(x => x !== b);
+        }
+      }
+    }
+    const short = want.find(w => w.got.length < w.n);
+    if (short) fail(`Pick ${short.n} bike(s) for ${short.l.brand} ${short.l.model}${txt(short.l.color) ? ` (${short.l.color})` : ''}.`);
+    if (pool.length) fail(`${pool[0].chassis_no} does not match any line of the order.`);
+    const bikes = exact.concat(...want.map(w => w.got));
+    for (const b of bikes) { b.status = 'Reserved'; b.held_for = o.order_no; }
+    o.status = 'Accepted'; o.bikes = bikes.map(b => b.chassis_no); o.problems = [];
+    return { message: `Order ${o.order_no} accepted: ${plural(bikes.length, 'bike')} held for the branch.` };
+  }));
+  on('POST', '/api/branch/orders/<id>/reject', ({ id }, d) => tx(st => {
+    const o = need(get(st, 'branch_orders', id));
+    if (!['New', 'Accepted'].includes(o.status)) fail(`Order ${o.order_no} is ${o.status.toLowerCase()}.`);
+    if (!txt(d.reason)) fail('Give a reason for the branch.');
+    release(st, o.order_no);
+    o.status = 'Rejected'; o.reason = txt(d.reason); o.bikes = [];
+    return { message: `Order ${o.order_no} rejected.` };
+  }));
+
+  on('POST', '/api/branch/orders/<id>/dispatch', ({ id }) => tx(st => {
+    const o = need(get(st, 'branch_orders', id));
+    if (o.status !== 'Accepted') fail('Only an accepted order can be dispatched.');
+    const bikes = o.bikes.map(ch => byChassis(st, ch));
+    if (!bikes.length || bikes.some(b => !b || b.held_for !== o.order_no)) fail('A bike of this order is no longer held. Reject the order.');
+    const dn = insert(st, 'dispatch_notes', { dn_no: nextDnNo(st), order_no: o.order_no, branch_order_id: o.id, date: now(),
+      branch_name: (st.link.branch && st.link.branch.branch_name) || BRANCH_NAME, bikes: bikes.map(bikeSnap) });
+    for (const b of bikes) { b.status = 'At Branch'; b.held_for = null; b.branch_dn = dn.dn_no; }
+    o.status = 'Dispatched'; o.dn_no = dn.dn_no;
+    return { message: `Dispatch note ${dn.dn_no}: ${plural(bikes.length, 'bike')} sent to the branch.`,
+             dn_no: dn.dn_no, dispatch_id: dn.id };
+  }));
+
+  on('GET', '/api/documents/dispatch/<id>', async ({ id }) => {
+    const note = need(get(S(), 'dispatch_notes', id));
+    return new Doc(await PDF().dispatchNote({ note: clone(note) }), `DispatchNote_${note.dn_no}.pdf`);
+  });
+
+  on('GET', '/api/branch/account', () => {
+    const st = S(), br = st.link.branch || {}, a = br.account || {};
+    const theirs = new Map(arr(a.at_branch).map(x => [x.chassis_no, x]));
+    const soldThere = new Map(arr(a.sold).map(x => [x.chassis_no, x]));
+    const atBranch = st.inventory.filter(b => b.status === 'At Branch').map(b => {
+      const t = theirs.get(b.chassis_no) || {}; theirs.delete(b.chassis_no);
+      return { id: b.id, brand: b.brand, model: b.model, color: b.color || '', chassis_no: b.chassis_no,
+               dn_no: b.branch_dn || null, ho_price: b.sales_price,
+               status: t.status || (soldThere.has(b.chassis_no) ? 'Sold' : 'At Branch'),
+               sales_price: t.sales_price ?? null, cost_price: t.cost_price ?? null, cost_mode: t.cost_mode || null,
+               margin: t.margin ?? null };
+    });
+    for (const t of theirs.values())   // known to the branch only (e.g. an HO row edited away)
+      atBranch.push({ id: null, brand: t.brand, model: t.model, color: t.color || '', chassis_no: t.chassis_no, dn_no: null,
+                      ho_price: null, status: t.status, sales_price: t.sales_price ?? null, cost_price: t.cost_price ?? null,
+                      cost_mode: t.cost_mode || null, margin: t.margin ?? null });
+    return { branch_name: br.branch_name || BRANCH_NAME, updated_at: br.updated_at ? ymdhm(br.updated_at) : null,
+             synced: !!br.account, owed: Number(a.owed) || 0, margin_pct: a.margin_pct ?? null, sold: arr(a.sold),
+             payments: arr(a.payments), at_branch: atBranch };
+  });
+
+  globalThis.Server = { request, waNumber, round, link: { own: 'ho.json', peer: 'ehaliyagoda.json', build, apply } };
 })();

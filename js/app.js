@@ -158,7 +158,8 @@ function skeleton(n=3){ return Array.from({length:n}).map(()=>`<div class="skele
 function statusPill(s){
   const c = {Available:'pill-available', Reserved:'pill-reserved', Sold:'pill-sold', Returned:'pill-returned',
     Active:'pill-reserved', Completed:'pill-passed', Cancelled:'pill-sold', sent:'pill-passed', shared:'pill-passed', cancelled:'pill-sold', failed:'pill-failed',
-    Passed:'pill-passed', Failed:'pill-failed'}[s] || 'pill-pending';
+    Passed:'pill-passed', Failed:'pill-failed', 'At Branch':'pill-returned', New:'pill-pending', Accepted:'pill-reserved',
+    Rejected:'pill-failed', Dispatched:'pill-returned', Received:'pill-passed'}[s] || 'pill-pending';
   return `<span class="status-pill ${c}">${esc(s)}</span>`;
 }
 function row(label, value){ return `<div class="flex justify-between gap-3"><span class="opacity-60">${label}</span><span class="text-right">${value}</span></div>`; }
@@ -248,6 +249,7 @@ const MODULES = {
   sales:       ['Sell', 'New Invoice', moduleSales],
   docs:        ['Documents', 'Legal Print Deck · Share', moduleDocs],
   reservations:['Reservations', 'Advance Bookings', moduleReservations],
+  branch:      ['Branch', 'Ehaliyagoda · Orders · Stock · Account', moduleBranch],
   leasing:     ['Leasing', 'Proforma Leasing Invoice', moduleLeasing],
   purchase:    ['Purchase', 'Add Bikes · Excel Import', modulePurchase],
   vendors:     ['Vendors', 'Vendor Directory', moduleVendors],
@@ -281,7 +283,8 @@ function navTo(type){
   const m = document.querySelector('main'); m.classList.remove('page-in'); void m.offsetWidth; m.classList.add('page-in');
 }
 function openMoreSheet(){
-  const items = [['reservations','bookmark','Reservations'],['leasing','bank','Leasing Invoice'],['purchase','cart','Purchase'],
+  const nNew = ((window.Store && Store.state && Store.state.branch_orders) || []).filter(o => o.status === 'New').length;
+  const items = [['reservations','bookmark','Reservations'],['branch','box',`Branch${nNew ? ` (${nNew} new)` : ''}`],['leasing','bank','Leasing Invoice'],['purchase','cart','Purchase'],
     ['vendors','truck','Vendors'],['customers','user','Customers'],['summary','file','Summary'],['settings','sliders','Settings']];
   const tile = (go, ic, label) => `<button onclick="closeModal();${go}" class="surface rounded-2xl p-3 flex flex-col items-start gap-3 text-left font-semibold text-sm" style="min-height:92px">
       <span class="icon-tile" style="background:var(--accent);color:var(--brand)">${icon(ic)}</span>${label}</button>`;
@@ -311,6 +314,14 @@ function loadStats(){
           <span class="mx-auto block w-5 h-5" style="color:${c.accent}">${icon(c.ic,'w-5 h-5')}</span>
           <p class="count text-xl font-extrabold leading-tight mt-1">${esc(c.value)}</p>
           <p class="text-[10px] text-muted font-medium leading-tight">${c.label}</p></div>`).join('')}
+      </div>
+      <div class="col-span-full grid grid-cols-2 gap-2">
+        <button onclick="navTo('branch')" class="surface rounded-2xl p-3 text-left">
+          <p class="flex items-center gap-1.5 text-[11px] text-muted font-medium">${icon('box','w-4 h-4')} At branch</p>
+          <p class="count text-xl font-extrabold leading-tight mt-1">${esc(s.at_branch ?? 0)}</p></button>
+        <button onclick="navTo('branch')" class="surface rounded-2xl p-3 text-left">
+          <p class="flex items-center gap-1.5 text-[11px] text-muted font-medium">${icon('bank','w-4 h-4')} Branch owes HO</p>
+          <p class="count text-base font-extrabold leading-tight mt-1 break-words">${money(s.branch_owes)}</p></button>
       </div>`;
     $('stat-cards').querySelectorAll('.count').forEach(el => countUp(el));
   }).catch(()=>{ $('stat-cards').innerHTML = `<div class="col-span-full text-xs opacity-50">Unable to load showroom figures.</div>`; });
@@ -349,7 +360,7 @@ function renderInventory(){
   const list = $('inv-list'); if(!list) return;
   const q = ($('inv-search')?.value || '').toLowerCase().trim();
   const count = s => inventoryCache.filter(i => !s || i.status === s).length;
-  $('inv-chips').innerHTML = ['','Available','Reserved','Sold'].map(s =>
+  $('inv-chips').innerHTML = ['','Available','Reserved','At Branch','Sold'].map(s =>
     `<button onclick="setInvFilter('${s}')" class="chip ${invFilter===s?'active':''}">${s||'All'} · ${count(s)}</button>`).join('');
   const rows = inventoryCache.filter(i => (!invFilter || i.status === invFilter) &&
     (!q || `${i.brand} ${i.model} ${i.chassis_no} ${i.engine_no}`.toLowerCase().includes(q)));
@@ -365,6 +376,9 @@ function renderInventory(){
         ${row('Price', `<b class="font-mono">${i.sales_price ? money(i.sales_price) : '—'}</b>`)}
         ${row('Cost', `<span class="font-mono">${money(i.cost_price)}</span>`)}
         ${row('PDI', statusPill(i.pdi_status))}
+        ${i.held_for ? row('Held', `<span class="font-mono">${esc(i.held_for)}</span>`) : ''}
+        ${i.status === 'At Branch' && i.branch_dn ? row('Dispatch', `<span class="font-mono">${esc(i.branch_dn)}</span>`) : ''}
+        ${i.status === 'Available' && i.returned_from_branch ? row('Returned from branch', `<span class="font-mono">${esc(i.returned_from_branch)}</span>`) : ''}
       </div>
       <div class="grid grid-cols-2 gap-2 mt-3">
         <button onclick="bikeForm(${i.id})" class="btn-ghost text-xs">Edit</button>
@@ -601,6 +615,144 @@ async function cancelReservation(id){
     showToast((await send(`/api/reservations/${id}/cancel`, {})).message);
     openFeature(currentModule);
   }catch(e){ showToast(e.message, 'error'); }
+}
+
+/* ----------------------------------------------------------------- Branch
+   HO <-> Ehaliyagoda link (LINK_SPEC.md). Orders arrive and answers leave on Sync. */
+let branchTab = 'orders', branchOrders = [];
+function moduleBranch(content){
+  content.innerHTML = `<div id="br-seg"></div><div id="br-body" class="${GRID}">${skeleton()}</div>`;
+  switchBranchTab(branchTab);
+}
+function switchBranchTab(t){
+  branchTab = t;
+  $('br-seg').innerHTML = segHtml([['orders','Orders'],['at','At branch'],['acct','Account']], t, 'switchBranchTab');
+  $('br-body').innerHTML = skeleton();
+  if(t === 'orders') api('/api/branch/orders').then(d => { branchOrders = d; renderBranchOrders(); }).catch(fail('br-body'));
+  else api('/api/branch/account').then(a => { if($('br-body')) $('br-body').innerHTML = t === 'at' ? atBranchHtml(a) : branchAccountHtml(a); }).catch(fail('br-body'));
+}
+function lineHtml(l){
+  return l.chassis_no ? `<span class="vin-plate">${esc(l.chassis_no)}</span>`
+    : `<span class="chip">${esc(l.brand)} ${esc(l.model)}${l.color ? ' · ' + esc(l.color) : ''} × ${esc(l.qty)}</span>`;
+}
+function renderBranchOrders(){
+  const box = $('br-body'); if(!box) return;
+  box.innerHTML = branchOrders.length ? branchOrders.map(o => `
+    <div class="surface rounded-2xl p-4">
+      <div class="flex justify-between items-start gap-2">
+        <div class="min-w-0"><p class="font-mono text-xs font-bold">${esc(o.order_no)}</p>
+          <p class="font-semibold">${o.kind === 'customer' ? 'Customer pre-order' : 'Restock'}</p>
+          <p class="text-[11px] opacity-60">${esc(o.date)}</p></div>
+        ${statusPill(o.status)}
+      </div>
+      <div class="flex flex-wrap gap-1.5 my-3">${o.lines.map(lineHtml).join('')}</div>
+      <div class="text-xs space-y-1">
+        ${o.customer ? row('Customer', `${esc(o.customer.name)}${o.customer.phone ? ' · <span class="font-mono">' + esc(o.customer.phone) + '</span>' : ''}`) : ''}
+        ${o.advance ? row('Advance', `<span class="font-mono text-green-600">${money(o.advance.amount)}</span> · ${esc(o.advance.method)}`) : ''}
+        ${o.notes ? row('Note', esc(o.notes)) : ''}
+        ${o.bikes.length ? row('Bikes', `<span class="font-mono">${o.bikes.map(esc).join(', ')}</span>`) : ''}
+        ${o.dn_no ? row('Dispatch note', `<span class="font-mono">${esc(o.dn_no)}</span>`) : ''}
+        ${o.reason ? row('Reason', esc(o.reason)) : ''}
+        ${o.status === 'New' ? o.problems.map(p => `<p class="below-cost">⚠ ${esc(p)}</p>`).join('') : ''}
+      </div>
+      <div class="grid grid-cols-2 gap-2 mt-3">
+        ${o.status === 'New' ? `<button onclick="acceptBranchForm(${o.id})" class="btn-primary rounded-xl text-xs">Accept</button>` : ''}
+        ${o.status === 'Accepted' ? `<button onclick="dispatchBranchOrder(${o.id})" class="btn-primary rounded-xl text-xs">🚚 Dispatch</button>` : ''}
+        ${['New','Accepted'].includes(o.status) ? `<button onclick="rejectBranchForm(${o.id})" class="btn-ghost text-xs" style="color:#dc2626">Reject</button>` : ''}
+        ${o.dispatch_id ? `<button onclick="openDoc('/api/documents/dispatch/${o.dispatch_id}')" class="btn-ghost text-xs col-span-2">📄 Dispatch note</button>` : ''}
+      </div>
+    </div>`).join('') : emptyState('box','No branch orders yet','Orders from Ehaliyagoda arrive when you tap Sync.');
+}
+/* Exact bikes are already held; each model line gets one select per unit (same brand + model, colour matches first) */
+async function acceptBranchForm(id){
+  const o = branchOrders.find(x => x.id === id); if(!o) return;
+  try{ await refreshInventory(); }catch(e){ return showToast(e.message, 'error'); }
+  const same = (a, b) => String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase();
+  let k = 0;
+  const units = o.lines.map(l => {
+    if(l.chassis_no) return `<div class="flex justify-between items-center text-xs">${lineHtml(l)}<span class="opacity-60">held</span></div>`;
+    const opts = inventoryCache.filter(b => (b.status === 'Available' || b.held_for === o.order_no) && same(b.brand, l.brand) && same(b.model, l.model))
+      .sort((a, b) => same(b.color, l.color) - same(a.color, l.color));
+    return Array.from({length: Math.max(parseInt(l.qty, 10) || 1, 1)}, (_, u) => `
+      <div><label class="field-label">${esc(l.brand)} ${esc(l.model)}${l.color ? ' · ' + esc(l.color) : ''} — unit ${u + 1}</label>
+        <select id="acc-${k++}" class="input-field">${opts.length ? opts.map((b, j) => `<option value="${b.id}" ${j === u ? 'selected' : ''}>${esc(b.chassis_no)} · ${esc(b.color) || '—'} · ${money(b.sales_price)}</option>`).join('')
+          : '<option value="">No matching bike in stock</option>'}</select></div>`).join('');
+  }).join('');
+  openModal(`Accept ${o.order_no}`, `<div class="space-y-3">${units}</div>
+    <p class="text-[11px] opacity-60 mt-3">The bikes are held for the branch until you dispatch them.</p>`,
+    `<button onclick="closeModal()" class="btn-ghost px-4 text-sm">Cancel</button>
+     <button onclick="acceptBranchOrder(${id}, ${k})" class="btn-primary px-5 rounded-xl text-sm">Accept</button>`);
+}
+async function acceptBranchOrder(id, n){
+  const bikes = Array.from({length: n}, (_, i) => $(`acc-${i}`).value);
+  if(bikes.some(b => !b)) return showToast('Pick a bike for every unit.', 'error');
+  if(new Set(bikes).size !== bikes.length) return showToast('The same bike is picked twice.', 'error');
+  try{ showToast((await send(`/api/branch/orders/${id}/accept`, {bikes})).message); closeModal(); switchBranchTab('orders'); }
+  catch(e){ showToast(e.message, 'error'); }
+}
+function rejectBranchForm(id){
+  const o = branchOrders.find(x => x.id === id) || {};
+  openModal(`Reject ${o.order_no || ''}`, `
+    <label class="field-label">Reason for the branch *</label><input id="rej-reason" class="input-field" placeholder="e.g. sold already">
+    <p class="text-[11px] opacity-60 mt-2">Held bikes go back to Available. The branch sees the reason on Sync.</p>`,
+    `<button onclick="closeModal()" class="btn-ghost px-4 text-sm">Cancel</button>
+     <button onclick="rejectBranchOrder(${id})" class="btn-primary px-5 rounded-xl text-sm">Reject</button>`);
+}
+async function rejectBranchOrder(id){
+  const reason = $('rej-reason').value.trim();
+  if(!reason) return showToast('Give a reason for the branch.', 'error');
+  try{ showToast((await send(`/api/branch/orders/${id}/reject`, {reason})).message); closeModal(); switchBranchTab('orders'); }
+  catch(e){ showToast(e.message, 'error'); }
+}
+async function dispatchBranchOrder(id){
+  const o = branchOrders.find(x => x.id === id) || {};
+  if(!confirm(`Dispatch ${o.bikes.length} bike(s) for ${o.order_no} to the branch? They leave HO stock.`)) return;
+  try{
+    const d = await send(`/api/branch/orders/${id}/dispatch`, {});
+    showToast(d.message);
+    openModal('🚚 Dispatched', `${TICK}<p class="text-sm text-center">Dispatch note <b class="font-mono">${esc(d.dn_no)}</b> made. Send the bikes with a printed copy; the branch receives them on Sync.</p>`,
+      `<button onclick="openDoc('/api/documents/dispatch/${d.dispatch_id}')" class="btn-primary px-4 rounded-xl text-sm">📄 Dispatch note</button>
+       <button onclick="closeModal();switchBranchTab('orders')" class="btn-ghost px-4 text-sm">Done</button>`);
+  }catch(e){ showToast(e.message, 'error'); }
+}
+function atBranchHtml(a){
+  if(!a.at_branch.length) return emptyState('box','No bikes at the branch','Dispatched bikes show here.');
+  return a.at_branch.map(b => `
+    <div class="surface rounded-2xl p-4">
+      <div class="flex justify-between items-start gap-2">
+        <div class="min-w-0"><p class="font-bold">${esc(b.brand)} ${esc(b.model)}</p><p class="text-[11px] opacity-60">${esc(b.color) || '—'}${b.dn_no ? ' · ' + esc(b.dn_no) : ''}</p></div>
+        ${statusPill(b.status)}
+      </div>
+      <div class="flex flex-wrap gap-1.5 my-3"><span class="vin-plate">${esc(b.chassis_no)}</span></div>
+      <div class="text-xs space-y-1">
+        ${b.ho_price != null ? row('HO price', `<span class="font-mono">${money(b.ho_price)}</span>`) : ''}
+        ${row('Branch price', `<b class="font-mono">${b.sales_price != null ? money(b.sales_price) : '—'}</b>`)}
+        ${row('Branch cost', b.cost_price != null ? `<span class="font-mono">${money(b.cost_price)}</span>${b.cost_mode ? ` <span class="opacity-60">(${b.cost_mode === 'fixed' ? money(b.margin) : esc(b.margin) + '%'} margin)</span>` : ''}` : '—')}
+      </div>
+    </div>`).join('') + `<p class="text-[11px] opacity-50 col-span-full">Branch figures as of ${esc(a.updated_at || 'the last Sync')}.</p>`;
+}
+function branchAccountHtml(a){
+  if(!a.synced) return emptyState('bank','No branch account yet','It arrives when the branch and HO have both synced.');
+  const list = (rows, fn, none) => rows.length ? rows.map(fn).join('') : `<p class="text-[11px] opacity-40">${none}</p>`;
+  return `
+    <div class="card-dark rounded-3xl p-5 col-span-full">
+      <p class="text-xs font-medium opacity-70">${esc(a.branch_name)} owes Head Office</p>
+      <p class="text-[1.9rem] leading-tight font-extrabold tracking-tight mt-1 break-words">${money(a.owed)}</p>
+      <p class="text-xs opacity-60 mt-1">Bikes sold at cost − payments · updated ${esc(a.updated_at || '—')}</p>
+    </div>
+    <div class="surface rounded-2xl p-4">
+      <h3 class="${H3}">Sold at the branch · ${a.sold.length}</h3>
+      ${list(a.sold, x => `<div class="flex justify-between gap-2 text-xs py-1.5 border-b border-black/5">
+        <span>${esc(x.brand)} ${esc(x.model)} · <span class="font-mono">${esc(x.chassis_no)}</span><br><span class="opacity-60 font-mono">${esc(x.invoice_no)} · ${esc(String(x.date || '').slice(0, 10))}</span></span>
+        <span class="font-mono shrink-0">${money(x.cost)}</span></div>`, 'No branch sales yet.')}
+    </div>
+    <div class="surface rounded-2xl p-4">
+      <h3 class="${H3}">Payments to HO · ${a.payments.length}</h3>
+      ${list(a.payments, x => `<div class="flex justify-between gap-2 text-xs py-1.5 border-b border-black/5">
+        <span><span class="font-mono">${esc(x.payment_no)}</span> · ${esc(x.method)}${x.reference ? ' · ' + esc(x.reference) : ''}<br><span class="opacity-60">${esc(String(x.date || '').slice(0, 10))}</span></span>
+        <span class="font-mono text-green-600 shrink-0">${money(x.amount)}</span></div>`, 'No payments yet.')}
+    </div>
+    <p class="text-[11px] opacity-50 col-span-full">Read-only: the branch records sales and payments.</p>`;
 }
 
 /* ------------------------------------------- Documents (Legal Print Deck) */

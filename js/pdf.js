@@ -270,6 +270,57 @@
     return blob(pdf);
   }
 
+  // dispatch note: HO -> branch stock transfer (no prices owed until the branch sells)
+  async function dispatchNote({ note }) {
+    const n = note || {}, bikes = n.bikes || [];
+    const [pdf, c] = await sheet();
+    await header(c, 'PRESTIGE BIKES', ['DISPATCH NOTE', 22, 60], 10, [[n.dn_no, 80], [dmy(toDate(n.date)), 94]]);
+    parties(c, 'FROM', 'TO', v(n.branch_name) || 'Prestige Bikes — Ehaliyagoda Branch',
+      ['Stock transfer from Head Office', `Branch order: ${v(n.order_no) || '-'}`]);
+    const fit = (t, w) => { let s = c.clean(t); while (s && c.width(s) > w) s = s.slice(0, -1); return s; };
+    const cols = [['#', 8, 14], ['VEHICLE', 26, 140], ['CHASSIS NO', 172, 110], ['ENGINE NO', 288, 100], ['COLOUR', 394, 60]];
+    const band = (y) => {   // table header band at y (bottom edge)
+      c.fill(BRAND); c.rect(M, y, PAGE_W - 2 * M, 22);
+      c.fill(WHITE); c.font(true, 8.5);
+      for (const [t, x] of cols) c.text(t, M + x, y + 7);
+      c.text('PRICE (LKR)', PAGE_W - M - 8, y + 7, 'right');
+    };
+    let y = PAGE_H - 240;
+    band(y);
+    y -= 18;
+    bikes.forEach((b, i) => {
+      if (y < 60) {   // continuation page
+        c.page = pdf.addPage([PAGE_W, PAGE_H]);
+        c.fill(HEADER); c.rect(0, PAGE_H - 50, PAGE_W, 50);
+        c.fill(WHITE); c.font(true, 12); c.text(`DISPATCH NOTE ${v(n.dn_no)} (continued)`, M, PAGE_H - 32);
+        y = PAGE_H - 90; band(y); y -= 18;
+      }
+      c.fill(INK); c.font(false, 8.5);
+      const cells = [String(i + 1), `${vehicle(b)}${v(b.year) ? ` (${v(b.year)})` : ''}`, v(b.chassis_no), v(b.engine_no), v(b.color) || '-'];
+      cols.forEach(([, x, w], k) => c.text(fit(cells[k], w), M + x, y));
+      c.text(money(b.sales_price), PAGE_W - M - 8, y, 'right');
+      c.stroke(RULE); c.line(M, y - 6, PAGE_W - M, y - 6);
+      y -= 18;
+    });
+    if (y < 180) { c.page = pdf.addPage([PAGE_W, PAGE_H]); y = PAGE_H - 60; }   // totals + signatures need room
+    c.fill(BRAND); c.font(true, 11);
+    c.text(`TOTAL (${bikes.length} bike${bikes.length === 1 ? '' : 's'})`, PAGE_W - M - 130, y - 6, 'right');
+    c.text(money(bikes.reduce((s, b) => s + num(b.sales_price), 0)), PAGE_W - M - 8, y - 6, 'right');
+    c.fill(GREY); c.font(false, 8);
+    c.text('Prices are Head Office sales prices. This is a stock transfer, not a sale or tax invoice.', M, y - 26);
+    const sy = 110;
+    c.stroke([0.6, 0.6, 0.6]);
+    c.line(M, sy, M + 180, sy);
+    c.line(PAGE_W - M - 180, sy, PAGE_W - M, sy);
+    c.fill([0.4, 0.4, 0.4]); c.font(false, 8);
+    c.text('Dispatched by (Head Office)', M, sy - 12);
+    c.text('Received by (Branch)', PAGE_W - M - 180, sy - 12);
+    c.fill(HEADER); c.rect(0, 0, PAGE_W, 26);
+    c.fill(WHITE); c.font(false, 7.5);
+    c.text(`${COMPANY} · Head Office to branch stock transfer · Check every chassis and engine number on arrival`, PAGE_W / 2, 9, 'centre');
+    return blob(pdf);
+  }
+
   // ---------------------------------------------------------------- template overlays (_merge)
   // ops per page index: ['text', x, y, value, size, maxW?] | ['box', x0, y0, x1, y1] | ['logo', yBottom, yTop]
   async function overlay(template, pageOps) {
@@ -373,7 +424,7 @@
   }
 
   G.PDF = {
-    invoice, reservation, leasing, agreement, pdi,
+    invoice, reservation, leasing, agreement, pdi, dispatchNote,
     setAssetLoader(fn) { loader = fn; cache.clear(); },
   };
 })();
