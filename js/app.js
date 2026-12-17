@@ -1264,7 +1264,7 @@ async function tryUnlock(auto){
 }
 function forgotPin(){
   $('lock-help').innerText = 'The PIN cannot be recovered. Clear this site\'s data in the browser settings (this erases the data on this phone), ' +
-    'then open the app again and restore your latest backup file, or use Download from GitHub in Settings → Backups & Sync.';
+    'then open the app again and restore your latest backup file, or set up GitHub again in Settings → Backups & Sync and tap Sync.';
 }
 
 /* ------------------------------------------------- header badges + resume */
@@ -1279,7 +1279,8 @@ function updateBadges(){
   box.innerHTML = (off ? '<span class="status-pill pill-sold">Offline</span>' : '') +
     (syncBusy ? `<span class="status-pill pill-reserved badge-in">${icon('refresh','spin')}Syncing</span>`
     : syncedFlash ? `<span class="status-pill pill-passed badge-in">✓ Synced</span>`
-    : uns ? `<button onclick="openFeature('settings')" class="status-pill pill-pending badge-in" title="Changes not uploaded to GitHub yet"><span class="pulse-dot">●</span> Unsynced</button>` : '');
+    : uns ? `<button onclick="pullSync()" class="status-pill pill-pending badge-in" title="Changes not on GitHub yet: tap to sync"><span class="pulse-dot">●</span> Sync</button>`
+    : (window.Sync && Sync.status && Sync.status().configured && !off) ? `<button onclick="pullSync()" class="status-pill pill-passed badge-in" title="Sync with GitHub">${icon('refresh','w-3 h-3')} Sync</button>` : '');
 }
 function setSyncBusy(on, ok){
   syncBusy = Math.max(0, syncBusy + (on ? 1 : -1));
@@ -1290,17 +1291,11 @@ function setSyncBusy(on, ok){
 window.addEventListener('ho:sync-busy', e => setSyncBusy(e.detail === true, e.detail === 'done'));   // sync.js sends true, then 'done' or false
 
 /* Pull down on the Home page to run a GitHub sync */
+/* One Sync (header button, pull-down on Home, Settings card): sync.js shows the result and the spinner */
 async function pullSync(){
-  const st = window.Sync && Sync.status ? Sync.status() : null;
-  if(!st || !st.configured) return showToast('Set up GitHub sync in Settings → Backups & Sync first.', 'warning');
-  if(!navigator.onLine) return showToast('Offline. Connect to the internet to sync.', 'warning');
-  setSyncBusy(true);
-  let ok = false;
-  try{
-    if(st.unsynced){ const r = await Sync.upload(); showToast(`Uploaded to GitHub (rev ${r.rev})`); ok = true; }
-    else { const r = await Sync.checkRemote(); ok = !r.remote_newer; ok ? showToast('Up to date with GitHub.') : showToast('GitHub has newer data. Download it in Settings → Backups & Sync.', 'warning'); }
-  }catch(e){ showToast(e.message, 'error'); }
-  finally{ setSyncBusy(false, ok); if(currentModule === 'dashboard') loadStats(); }
+  if(!(window.Sync && Sync.syncNow)) return;
+  await Sync.syncNow();
+  if(currentModule === 'dashboard') loadStats();
 }
 let ptr = null, pull = null;
 document.addEventListener('touchstart', e => {
@@ -1345,7 +1340,10 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('online', updateBadges);
 window.addEventListener('offline', updateBadges);
 // Sync restored / downloaded data: every module reloads from Server on open, so only refresh what Settings shows
-window.addEventListener('ho:data-replaced', () => { updateBadges(); renderPinBox(); });
+window.addEventListener('ho:data-replaced', () => {
+  updateBadges(); renderPinBox();
+  if(!$('modal-root').firstElementChild && currentModule !== 'settings') openFeature(currentModule);   // show what Sync brought in
+});
 
 /* sw.js activates new versions at once (skipWaiting); the open page keeps the old files until reloaded */
 function registerSW(){

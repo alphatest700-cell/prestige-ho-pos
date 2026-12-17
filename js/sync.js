@@ -1,9 +1,11 @@
 /* Backups & Sync (classic script → globalThis.Sync). Contract: PHONE_SPEC.md "Sync".
    Snapshots live in Store; GitHub sync = one data file in a PRIVATE repo via the REST contents API.
-   The token lives only in localStorage ('ho_gh_token'): never in state, exports, logs or error texts. */
+   The token lives only in localStorage ('ho_gh_token'): never in state, exports, logs or error texts.
+   One Sync = own data (download if GitHub is newer / upload this phone's changes) + the HO<->branch link
+   (Server.link: read the peer's file in the private link repo, apply it, write our own file). */
 (function () {
   'use strict';
-  const TOKEN_KEY = 'ho_gh_token', INFO_KEY = 'ho_sync_info';
+  const TOKEN_KEY = 'ho_gh_token', INFO_KEY = 'ho_sync_info', EV = 'ho';   // per-app names (same origin as the other app)
   const DATA = 'data/state.json', TEST_FILE = 'sync-test.txt';
   const AUTO_MS = 20 * 3600 * 1000, KEEP = 14;
 
@@ -72,12 +74,12 @@
   }
 
   // path '' = the repo itself. GET of a missing file → null (first upload).
-  async function gh(method, path, { raw = false, body } = {}) {
+  async function gh(method, path, { raw = false, body, repo } = {}) {
     const s = settings(), token = getToken();
     if (!s.gh_owner || !s.gh_repo || !token) throw fail('GitHub sync is not set up — fill in owner, repo and token first.', { code: 'not_configured' });
     if (!online()) throw fail('Offline — connect to the internet and try again.', { code: 'offline' });
     const branch = s.gh_branch || 'main';
-    let url = `https://api.github.com/repos/${encodeURIComponent(s.gh_owner)}/${encodeURIComponent(s.gh_repo)}`;
+    let url = `https://api.github.com/repos/${encodeURIComponent(s.gh_owner)}/${encodeURIComponent(repo || s.gh_repo)}`;
     if (path) url += `/contents/${path}` + (method === 'GET' ? `?ref=${encodeURIComponent(branch)}` : '');
     const headers = {
       Authorization: `Bearer ${token}`,
@@ -98,18 +100,18 @@
     throw httpError(res.status, msg);
   }
 
-  async function getFile(path) { // → null | {sha, text}
-    const j = await gh('GET', path);
+  async function getFile(path, repo) { // → null | {sha, text}
+    const j = await gh('GET', path, { repo });
     if (!j) return null;
     // Files over 1 MB come back without inline content; fetch those raw.
-    const text = j.content ? fromB64(j.content) : await gh('GET', path, { raw: true });
+    const text = j.content ? fromB64(j.content) : await gh('GET', path, { raw: true, repo });
     return { sha: j.sha, text };
   }
 
-  function putFile(path, text, sha, message) {
+  function putFile(path, text, sha, message, repo) {
     const body = { message, content: toB64(text), branch: settings().gh_branch || 'main' };
     if (sha) body.sha = sha;
-    return gh('PUT', path, { body });
+    return gh('PUT', path, { body, repo });
   }
 
   function parseRemote(text) {
@@ -126,15 +128,14 @@
     return track(async () => {
       for (let attempt = 0; ; attempt++) {
         const remote = await getFile(DATA);
-        if (remote) {
-          const rrev = parseRemote(remote.text).meta.rev || 0;
-          if (rrev > (Store.state.meta.remote_rev || 0)) {
-            setInfo({ remote_newer: true });
-            throw fail('Another phone uploaded newer data — Download first.', { code: 'remote_newer' });
-          }
+        const rrev = remote ? parseRemote(remote.text).meta.rev || 0 : 0;
+        if (rrev > (Store.state.meta.remote_rev || 0)) {
+          setInfo({ remote_newer: true });
+          throw fail('Another phone uploaded newer data — Sync to get it first.', { code: 'remote_newer' });
         }
-        // The uploaded copy already carries the rev this phone will have after the bookkeeping tx below.
-        const exp = Store.exportData(), next = exp.meta.rev + 1;
+        // The uploaded copy already carries the rev this phone will have after the bookkeeping tx below,
+        // always above GitHub's, so every other phone sees it as newer.
+        const exp = Store.exportData(), next = Math.max(exp.meta.rev, rrev) + 1;
         Object.assign(exp.meta, { rev: next, synced_rev: next, remote_rev: next });
         try {
           await putFile(DATA, JSON.stringify(exp), remote && remote.sha, `Sync rev ${next} from phone ${devShort()}`);
@@ -142,7 +143,7 @@
           if (e.code === 'conflict' && attempt === 0) continue; // re-fetch and re-apply the newer-remote rule
           throw e;
         }
-        await Store.tx(d => { d.meta.synced_rev = next; d.meta.remote_rev = next; });
+        await Store.tx(d => { d.meta.rev = next - 1; d.meta.synced_rev = next; d.meta.remote_rev = next; });   // tx adds 1 -> rev = next
         setInfo({ last_sync_at: localIso(), remote_newer: false });
         return { ok: true, rev: next };
       }
@@ -166,6 +167,87 @@
       setInfo({ last_sync_at: localIso(), remote_newer: false });
       return { ok: true, rev };
     });
+  }
+
+  /* ---- HO <-> branch link: one private repo, each side writes ONLY its own file (see LINK_SPEC.md).
+     Server.link = { own, peer, build() -> object, apply(peerObject) -> Promise<string[] notes> }.
+     apply() runs its own Store.tx and only when something changed, so a repeat Sync changes nothing. */
+  const linkCfg = () => (globalThis.Server && Server.link) || null;
+  const linkRepo = () => settings().link_repo || 'prestige-link';
+  const linkReady = () => !!(linkCfg() && configured());
+  async function linkStep() {
+    const L = linkCfg(), repo = linkRepo();
+    if (!L) return { notes: [] };
+    const peer = await getFile(L.peer, repo);
+    let notes = [];
+    if (peer) {
+      let obj;
+      try { obj = JSON.parse(peer.text); } catch { throw fail(`${L.peer} in ${repo} is not valid JSON.`); }
+      notes = (await L.apply(obj)) || [];
+    }
+    const body = L.build(), mine = await getFile(L.own, repo);
+    const same = t => { try { const o = JSON.parse(t); delete o.updated_at; return JSON.stringify(o) === JSON.stringify(body); } catch { return false; } };
+    if (!mine || !same(mine.text))
+      await putFile(L.own, JSON.stringify({ ...body, updated_at: localIso() }), mine && mine.sha, `${L.own} from phone ${devShort()}`, repo);
+    setInfo({ last_link_at: localIso() });
+    return { notes };
+  }
+
+  /** One Sync: own data, then the link, then upload whatever changed.
+      choice: when BOTH this phone and GitHub changed -> 'github' (keep GitHub's) or 'phone' (keep this phone's).
+      Without a choice in that case it returns {needsChoice, changes} and changes nothing. */
+  async function sync({ choice } = {}) {
+    return track(async () => {
+      const m = Store.state.meta;
+      const remote = await getFile(DATA);
+      const rrev = remote ? parseRemote(remote.text).meta.rev || 0 : 0;
+      const remoteNewer = !!remote && rrev > (m.remote_rev || 0), local = m.rev > m.synced_rev;
+      if (remoteNewer && local && !choice) return { needsChoice: true, changes: m.rev - m.synced_rev };
+      let downloaded = false, uploaded = false;
+      if (remoteNewer && (!local || choice === 'github')) { await download({ force: true }); downloaded = true; }
+      else if (remoteNewer && choice === 'phone') {
+        await Store.snapshots.add(parseRemote(remote.text), 'github-copy');   // the copy we are about to overwrite
+        await Store.snapshots.prune(KEEP);
+        await Store.tx(d => { d.meta.remote_rev = rrev; });                   // lets upload() overwrite GitHub's copy
+      }
+      let link = { notes: [] };
+      if (linkCfg()) { try { link = await linkStep(); } catch (e) { link = { notes: [], error: e.message }; } }
+      if (Store.state.meta.rev > Store.state.meta.synced_rev) { await upload(); uploaded = true; }
+      setInfo({ last_sync_at: localIso(), remote_newer: false, link_error: link.error || '' });
+      return { ok: true, downloaded, uploaded, notes: link.notes, link_error: link.error || '' };
+    });
+  }
+
+  const emit = (name, detail) => { if (typeof globalThis.dispatchEvent === 'function')
+    globalThis.dispatchEvent(detail === undefined ? new Event(`${EV}:${name}`) : new CustomEvent(`${EV}:${name}`, { detail })); };
+  let syncing = null;   // card button, header badge and pull-to-sync share one run
+  /** The Sync button: asks when both sides changed, shows the result. Resolves with sync()'s result. */
+  function syncNow() {
+    if (!syncing) syncing = (async () => {
+      if (!configured()) { toast('Set up GitHub sync in Settings → Backups & Sync first.', 'warning'); return { ok: false }; }
+      if (!online()) { toast('Offline. Connect to the internet to sync.', 'warning'); return { ok: false }; }
+      emit('sync-busy', true);
+      let ok = false;
+      try {
+        let r = await sync();
+        if (r.needsChoice) {
+          const pick = await choose('This phone and GitHub both changed',
+            `<p>This phone has <b>${r.changes}</b> change${r.changes === 1 ? '' : 's'} that are not on GitHub, and another phone has uploaded newer data.</p>
+             <p>Pick the copy to keep. The other one is saved as a snapshot on this phone first, so nothing is lost.</p>`,
+            [['github', 'Keep GitHub copy'], ['phone', 'Keep this phone']]);
+          if (!pick) return { ok: false, cancelled: true };
+          r = await sync({ choice: pick });
+        }
+        const did = [r.downloaded && 'downloaded', r.uploaded && 'uploaded'].filter(Boolean).join(' + ');
+        toast(['Synced' + (did ? ` (${did})` : ''), ...r.notes].join(' · '));
+        if (r.link_error) toast('Branch link: ' + r.link_error, 'warning');
+        if (r.downloaded || r.notes.length) emit('data-replaced');
+        ok = true;
+        return r;
+      } catch (e) { toast(e.message, 'error'); return { ok: false, error: e.message }; }
+      finally { emit('sync-busy', ok ? 'done' : false); syncing = null; }
+    })();
+    return syncing;
   }
 
   // Background check for the "Remote is newer" badge.
@@ -264,17 +346,20 @@
   const hasToken = () => !!getToken();
   function clearToken() { LS.removeItem(TOKEN_KEY); }
 
-  async function saveConfig({ owner, repo, branch }) {
+  async function saveConfig({ owner, repo, branch, link }) {
     owner = String(owner || '').trim(); repo = String(repo || '').trim(); branch = String(branch || '').trim() || 'main';
+    link = String(link ?? settings().link_repo ?? '').trim() || 'prestige-link';
+    if (!/^[A-Za-z0-9_.-]+$/.test(link)) throw fail('Link repo: just the name, e.g. prestige-link.');
     if (!/^[A-Za-z0-9-]+$/.test(owner)) throw fail('GitHub owner: letters, numbers and - only (your GitHub user name).');
     if (!/^[A-Za-z0-9_.-]+$/.test(repo)) throw fail('Repo: just the name, e.g. prestige-ho-data.');
     if (!/^[^\s~^:?*[\\]+$/.test(branch)) throw fail('Branch name is not valid.');
-    await metaTx(d => { Object.assign(d.settings, { gh_owner: owner, gh_repo: repo, gh_branch: branch }); });
+    await metaTx(d => { Object.assign(d.settings, { gh_owner: owner, gh_repo: repo, gh_branch: branch, link_repo: link }); });
   }
 
   /* -------------------------------------------------------------------- UI */
   const H3 = 'section-label mb-3';
-  const TAGS = { auto: 'Daily', manual: 'Manual', 'before-restore': 'Before restore', 'before-download': 'Before download' };
+  const TAGS = { auto: 'Daily', manual: 'Manual', 'before-restore': 'Before restore', 'before-download': 'Before download',
+                 'github-copy': 'GitHub copy (replaced)' };
 
   function ask(title, html, okLabel) {
     if (typeof globalThis.openModal !== 'function') return Promise.resolve(globalThis.confirm ? confirm(title) : false);
@@ -291,6 +376,22 @@
         bd.onclick = e => { if (e.target === bd) done(false); };
         const x = bd.querySelector('[aria-label="Close"]'); if (x) x.onclick = () => done(false);
       }
+    });
+  }
+
+  /** Modal with several choices -> the chosen key, or null (Cancel / backdrop / swipe / ✕). */
+  function choose(title, html, options) {
+    if (typeof globalThis.openModal !== 'function') return Promise.resolve(null);
+    return new Promise(resolve => {
+      globalThis.openModal(title, `<div class="text-sm space-y-2">${html}</div>`,
+        `<button data-pick="" class="btn-ghost text-sm">Cancel</button>` +
+        options.map(([k, l], i) => `<button data-pick="${esc(k)}" class="${i ? 'btn-primary rounded-xl' : 'btn-ghost'} text-sm">${esc(l)}</button>`).join(''));
+      const first = document.querySelector('[data-pick]'), bd = first && first.closest('.modal-backdrop');
+      const done = v => { if (typeof globalThis.closeModal === 'function') closeModal(); resolve(v || null); };
+      if (!bd) return resolve(null);
+      bd.querySelectorAll('[data-pick]').forEach(b => { b.onclick = () => done(b.dataset.pick); });
+      bd.onclick = e => { if (e.target === bd) done(null); };
+      const x = bd.querySelector('[aria-label="Close"]'); if (x) x.onclick = () => done(null);
     });
   }
 
@@ -319,16 +420,18 @@
     const s = status(), pills = [];
     if (!s.online) pills.push('<span class="status-pill pill-sold">Offline</span>');
     if (!s.configured) pills.push('<span class="status-pill pill-sold">GitHub not set up</span>');
-    if (s.remote_newer) pills.push('<span class="status-pill pill-failed">Remote is newer — download first</span>');
+    if (s.remote_newer) pills.push('<span class="status-pill pill-failed">GitHub has newer data — tap Sync</span>');
     else if (s.unsynced) pills.push(`<span class="status-pill pill-pending">● ${s.rev - s.synced_rev} change${s.rev - s.synced_rev === 1 ? '' : 's'} not uploaded</span>`);
     else if (s.configured) pills.push('<span class="status-pill pill-passed">All synced</span>');
     return `<div class="flex flex-wrap gap-2 mb-2">${pills.join('')}</div>
       <div class="text-xs space-y-1">
         <div class="flex justify-between gap-3"><span class="opacity-60">Last daily backup</span><span>${esc(when(s.last_auto_backup))}</span></div>
         <div class="flex justify-between gap-3"><span class="opacity-60">Last GitHub sync</span><span>${esc(when(s.last_sync_at))}</span></div>
+        <div class="flex justify-between gap-3"><span class="opacity-60">Last link exchange</span><span>${esc(when(info().last_link_at))}</span></div>
         <div class="flex justify-between gap-3"><span class="opacity-60">Data version</span><span class="font-mono">rev ${s.rev} · uploaded ${s.synced_rev}</span></div>
       </div>
-      ${s.last_error ? `<p class="text-xs text-red-600 mt-2">⚠ ${esc(s.last_error)}</p>` : ''}`;
+      ${s.last_error ? `<p class="text-xs text-red-600 mt-2">⚠ ${esc(s.last_error)}</p>` : ''}
+      ${info().link_error ? `<p class="text-xs text-red-600 mt-1">⚠ Link: ${esc(info().link_error)}</p>` : ''}`;
   }
 
   async function snapsHtml() {
@@ -364,11 +467,8 @@
 
         <div class="space-y-3">
           <p class="field-label">GitHub sync (one phone at a time)</p>
-          <div class="grid grid-cols-2 gap-2">
-            <button data-act="upload" class="btn-primary rounded-xl text-sm">⬆ Upload to GitHub</button>
-            <button data-act="download" class="btn-ghost text-sm">⬇ Download from GitHub</button>
-          </div>
-          <p class="text-[11px] opacity-60">Upload when you finish on this phone. On the other phone, Download before you start.</p>
+          <button data-act="sync" class="btn-primary rounded-xl text-sm w-full">🔄 Sync now</button>
+          <p class="text-[11px] opacity-60">Sync gets newer data from GitHub, swaps orders, dispatches and returns between Head Office and the branch, and saves this phone's changes. Sync when you start and when you finish. You can also pull down on Home.</p>
           <details ${s.gh_owner && s.gh_repo && hasToken() ? '' : 'open'}>
             <summary class="text-xs font-semibold cursor-pointer py-2">GitHub setup</summary>
             <div class="space-y-3 mt-2">
@@ -378,6 +478,8 @@
                 <input data-f="repo" class="input-field" autocapitalize="off" autocomplete="off" spellcheck="false" value="${esc(s.gh_repo)}" placeholder="prestige-ho-data"></div>
               <div><label class="field-label">Branch</label>
                 <input data-f="branch" class="input-field" autocapitalize="off" autocomplete="off" spellcheck="false" value="${esc(s.gh_branch || 'main')}"></div>
+              <div><label class="field-label">Link repo (HO ↔ branch, private)</label>
+                <input data-f="link" class="input-field" autocapitalize="off" autocomplete="off" spellcheck="false" value="${esc(s.link_repo || 'prestige-link')}"></div>
               <div><label class="field-label">Access token</label>
                 <input data-f="token" type="password" class="input-field" autocomplete="off" autocapitalize="off" spellcheck="false"
                   placeholder="${hasToken() ? '•••••••• saved on this phone (paste to replace)' : 'github_pat_…'}"></div>
@@ -391,7 +493,7 @@
                 <ol class="list-decimal pl-5 space-y-1">
                   <li>On github.com create a new <b>PRIVATE</b> repository, e.g. <span class="font-mono">prestige-ho-data</span>.</li>
                   <li>GitHub → Settings → Developer settings → Personal access tokens → <b>Fine-grained tokens</b> → Generate new token.</li>
-                  <li>Repository access: <b>Only select repositories</b> → pick that repo only.</li>
+                  <li>Repository access: <b>Only select repositories</b> → pick that repo <b>and</b> the link repo <span class="font-mono">prestige-link</span>.</li>
                   <li>Permissions → Repository permissions → <b>Contents: Read and write</b>. Generate and copy the token.</li>
                   <li>Paste the token here, fill in your GitHub user and the repo name, tap <b>Save</b>, then <b>Test connection</b>.</li>
                 </ol>
@@ -410,12 +512,7 @@
       try { $('[data-part="snaps"]').innerHTML = await snapsHtml(); }
       catch (e) { $('[data-part="snaps"]').innerHTML = `<p class="text-xs opacity-60">${esc(e.message)}</p>`; }
     };
-    const dataChanged = () => { if (typeof globalThis.dispatchEvent === 'function') globalThis.dispatchEvent(new Event('ho:data-replaced')); };
-    // UI only: lets the header show a "Syncing" spinner while an upload/download runs
-    const syncing = fn => async () => {
-      const ev = b => { if (typeof globalThis.dispatchEvent === 'function') globalThis.dispatchEvent(new CustomEvent('ho:sync-busy', { detail: b })); };
-      ev(true); let ok = false; try { await fn(); ok = true; } finally { ev(ok ? 'done' : false); }
-    };
+    const dataChanged = () => emit('data-replaced');
     let busy = false;
     const run = async fn => {
       if (busy) return;
@@ -438,7 +535,8 @@
         await restoreSnapshot(id); toast('Snapshot restored'); dataChanged();
       }),
       'save-gh': () => run(async () => {
-        await saveConfig({ owner: $('[data-f="owner"]').value, repo: $('[data-f="repo"]').value, branch: $('[data-f="branch"]').value });
+        await saveConfig({ owner: $('[data-f="owner"]').value, repo: $('[data-f="repo"]').value, branch: $('[data-f="branch"]').value,
+                           link: $('[data-f="link"]').value });
         const t = $('[data-f="token"]').value.trim();
         if (t) { setToken(t); $('[data-f="token"]').value = ''; }
         toast('GitHub settings saved');
@@ -449,15 +547,7 @@
         if (!await ask('Remove token?', '<p>Sync stops on this phone until you paste a token again.</p>', 'Remove')) return;
         clearToken(); toast('Token removed from this phone'); renderCard(el);
       }),
-      upload: () => run(syncing(async () => { const r = await upload(); toast(`Uploaded to GitHub (rev ${r.rev})`); })),
-      download: () => run(async () => {
-        const st = status();
-        const warn = st.unsynced
-          ? `<p class="font-semibold text-red-600">This phone has ${st.rev - st.synced_rev} change(s) that were never uploaded. They will be replaced.</p>`
-          : '';
-        if (!await ask('Download from GitHub?', `${warn}<p>All data on this phone is replaced with the copy on GitHub.</p><p class="text-xs opacity-70">The current data is saved as a snapshot first.</p>`, 'Download')) return;
-        await syncing(async () => { const r = await download({ force: true }); toast(`Downloaded from GitHub (rev ${r.rev})`); dataChanged(); })();
-      }),
+      sync: () => run(syncNow),
     };
     el.onclick = e => {
       const btn = e.target.closest && e.target.closest('[data-act]');
@@ -477,7 +567,7 @@
   }
 
   globalThis.Sync = {
-    autoDaily, backupNow, restoreFromFile, restoreSnapshot, upload, download, status, testConnection,
-    checkRemote, saveConfig, setToken, hasToken, clearToken, renderCard,
+    autoDaily, backupNow, restoreFromFile, restoreSnapshot, upload, download, sync, syncNow, status, testConnection,
+    checkRemote, saveConfig, setToken, hasToken, clearToken, renderCard, linkReady,
   };
 })();

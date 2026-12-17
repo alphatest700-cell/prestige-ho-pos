@@ -5,13 +5,13 @@
   const DB_NAME = 'ho-pos', SCHEMA = 1;
   const APP = 'prestige-ho';   // marks HO data, so a branch backup can never be loaded here by mistake
   const TABLES = ['vendors', 'customers', 'purchase_orders', 'inventory', 'sales_orders', 'reservations',
-    'payments', 'share_log'];
+    'payments', 'share_log', 'branch_orders', 'dispatch_notes'];
   // Share texts ({vehicle} is filled in). The HO PC has no settings table; documents use its fixed wording.
   const DEFAULT_SETTINGS = {
     wa_message: 'Thank you for buying your {vehicle} from Prestige Bikes. Your invoice and agreement are attached.',
     wa_reservation_message: 'Thank you for reserving your {vehicle} at Prestige Bikes. Your advance receipt is attached.',
   };
-  const PHONE_SETTINGS = { pin_hash: '', gh_owner: '', gh_repo: '', gh_branch: 'main' };
+  const PHONE_SETTINGS = { pin_hash: '', gh_owner: '', gh_repo: '', gh_branch: 'main', link_repo: 'prestige-link' };
 
   const pad = n => String(n).padStart(2, '0');
   /** Local time as 'YYYY-MM-DDTHH:MM:SS' (never UTC). */
@@ -29,6 +29,7 @@
       settings: { ...DEFAULT_SETTINGS, ...PHONE_SETTINGS },
     };
     for (const t of TABLES) st[t] = [];
+    st.link = {};
     return st;
   }
 
@@ -37,6 +38,7 @@
     st.settings = { ...DEFAULT_SETTINGS, ...PHONE_SETTINGS, ...(st.settings || {}) };
     st.meta.next_id = st.meta.next_id || {};
     for (const t of TABLES) if (!Array.isArray(st[t])) st[t] = [];
+    if (!st.link || typeof st.link !== 'object') st.link = {};   // last copy of the peer's link file (HO <-> branch)
     return st;
   }
 
@@ -46,7 +48,7 @@
     if (obj.meta.app !== APP) throw new Error('This file is not a Prestige Bikes Head Office backup.');
     if (obj.meta.schema !== SCHEMA)
       throw new Error(`Unsupported backup version (schema ${obj.meta.schema}); this app reads schema ${SCHEMA}.`);
-    const bad = TABLES.filter(t => !Array.isArray(obj[t]));
+    const bad = TABLES.filter(t => obj[t] !== undefined && !Array.isArray(obj[t]));   // missing = added later, filled by normalize
     if (bad.length) throw new Error(`The backup is damaged: missing or invalid table(s) ${bad.join(', ')}.`);
     if (!obj.settings || typeof obj.settings !== 'object') throw new Error('The backup is damaged: settings missing.');
   }
