@@ -266,12 +266,31 @@
       const f = await getFile(TEST_FILE); // read check
       await putFile(TEST_FILE, `Connection test from phone ${devShort()} at ${localIso()}\n`, f && f.sha, 'Connection test'); // write check
       const isPublic = repo && repo.private === false;
+      const link = await testLink();
       return {
-        ok: true, private: !isPublic,
-        message: isPublic ? 'Connected, but this repo is PUBLIC — make it Private now: it holds customer data.'
-                          : 'Connected — this phone can read and write the repo.',
+        ok: true, private: !isPublic, link_ok: link.ok,
+        message: (isPublic ? 'Connected, but this repo is PUBLIC — make it Private now: it holds customer data.'
+                           : 'Connected — this phone can read and write the repo.') + ' ' + link.message,
       };
     });
+  }
+
+  /** Read + write check on the link repo, with its own test file per app so the two phones never clash. */
+  async function testLink() {
+    const L = linkCfg(), repo = linkRepo();
+    if (!L) return { ok: true, message: '' };
+    try {
+      const r = await gh('GET', '', { repo });
+      const path = `test-${L.own.replace(/\.json$/, '')}.txt`, f = await getFile(path, repo);
+      await putFile(path, `Link test from phone ${devShort()} at ${localIso()}\n`, f && f.sha, 'Link test', repo);
+      if (r && r.private === false) return { ok: false, message: `Link repo "${repo}": reachable but PUBLIC — make it Private.` };
+      return { ok: true, message: `Link repo "${repo}": OK.` };
+    } catch (e) {
+      const why = e.status === 404 || e.status === 403
+        ? `this phone's token has no access to it. Add "${repo}" to the token (Contents: Read and write), tap Update on GitHub, then Test again.`
+        : e.message;
+      return { ok: false, message: `Link repo "${repo}": NOT reachable — ${why}` };
+    }
   }
 
   let autoRunning = null; // start + visibilitychange can fire together
@@ -542,7 +561,7 @@
         toast('GitHub settings saved');
         renderCard(el);
       }),
-      test: () => run(async () => { const r = await testConnection(); toast(r.message, r.private ? 'success' : 'error'); }),
+      test: () => run(async () => { const r = await testConnection(); toast(r.message, r.private && r.link_ok !== false ? 'success' : 'error'); }),
       forget: () => run(async () => {
         if (!await ask('Remove token?', '<p>Sync stops on this phone until you paste a token again.</p>', 'Remove')) return;
         clearToken(); toast('Token removed from this phone'); renderCard(el);

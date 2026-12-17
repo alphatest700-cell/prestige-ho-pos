@@ -4,7 +4,7 @@
    The branch app lives on the same origin (github.io), so only 'ho-phone-*' caches are ever touched here,
    and every fetched app file is put back in the cache (self-heals if another app clears it). */
 const PREFIX = 'ho-phone-';
-const CACHE = PREFIX + 'v2';
+const CACHE = PREFIX + 'v3';
 const FILES = [
   './',
   './index.html',
