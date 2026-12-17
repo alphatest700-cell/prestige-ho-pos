@@ -1,0 +1,12 @@
+# The public repo holds only the app files GitHub Pages serves.
+# Specs, tests, tools and any data stay on the PC.
+*.md
+tests/
+tools/
+css/input.css
+tailwind.config.js
+*.db
+HO-import-*.json
+HO-backup-*.json
+node_modules/
+__pycache__/
