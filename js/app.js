@@ -744,7 +744,7 @@ function branchAccountHtml(a){
       <h3 class="${H3}">Sold at the branch · ${a.sold.length}</h3>
       ${list(a.sold, x => `<div class="flex justify-between gap-2 text-xs py-1.5 border-b border-black/5">
         <span>${esc(x.brand)} ${esc(x.model)} · <span class="font-mono">${esc(x.chassis_no)}</span><br><span class="opacity-60 font-mono">${esc(x.invoice_no)} · ${esc(String(x.date || '').slice(0, 10))}</span></span>
-        <span class="font-mono shrink-0">${money(x.cost)}</span></div>`, 'No branch sales yet.')}
+        <span class="font-mono shrink-0 text-right">${money(x.cost)}${x.reg_fee ? `<br><span class="opacity-60">incl. registration ${money(x.reg_fee)}</span>` : ''}</span></div>`, 'No branch sales yet.')}
     </div>
     <div class="surface rounded-2xl p-4">
       <h3 class="${H3}">Payments to HO · ${a.payments.length}</h3>
