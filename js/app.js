@@ -1425,12 +1425,13 @@ let syncBusy = 0, syncedFlash = 0;
 function updateBadges(){
   const box = $('net-badges'); if(!box) return;
   const m = (window.Store && Store.state && Store.state.meta) || {};
-  const off = !navigator.onLine, uns = (m.rev || 0) > (m.synced_rev || 0), key = `${off}${uns}${syncBusy}${syncedFlash}`;
+  const off = !navigator.onLine, uns = (m.rev || 0) > (m.synced_rev || 0), old = !!(window.Sync && Sync.status && Sync.status().remote_newer), key = `${off}${uns}${old}${syncBusy}${syncedFlash}`;
   if(key === badgeKey) return;
   badgeKey = key;
   box.innerHTML = (off ? '<span class="status-pill pill-sold">Offline</span>' : '') +
     (syncBusy ? `<span class="status-pill pill-reserved badge-in">${icon('refresh','spin')}Syncing</span>`
     : syncedFlash ? `<span class="status-pill pill-passed badge-in">✓ Synced</span>`
+    : old ? `<button onclick="pullSync()" class="status-pill pill-failed badge-in" style="white-space:nowrap" title="Another phone saved newer data: tap to sync">${icon('refresh','w-3 h-3')} Old data</button>`
     : uns ? `<button onclick="pullSync()" class="status-pill pill-pending badge-in" title="Changes not on GitHub yet: tap to sync"><span class="pulse-dot">●</span> Sync</button>`
     : (window.Sync && Sync.status && Sync.status().configured && !off) ? `<button onclick="pullSync()" class="status-pill pill-passed badge-in" title="Sync with GitHub">${icon('refresh','w-3 h-3')} Sync</button>` : '');
 }
@@ -1480,8 +1481,23 @@ function endPull(){
 }
 document.addEventListener('touchend', endPull, {passive:true});
 document.addEventListener('touchcancel', endPull, {passive:true});
-function runAutoDaily(){
-  try{ if(window.Sync && Sync.autoDaily) Promise.resolve(Sync.autoDaily()).catch(() => {}).then(updateBadges); }catch(e){}
+/* On open, on return and when back online: get newer data first, then the daily backup.
+   Data is only swapped on the Home page with nothing open, so a half-filled form is never lost. */
+let checking = false;
+async function runAutoDaily(){
+  if(checking || !window.Sync) return;
+  checking = true;
+  try{
+    const s = Sync.status();
+    if(s.configured && s.online){
+      const r = await Sync.checkRemote(() => currentModule === 'dashboard' && !$('modal-root').firstElementChild && !$('sheet-root').firstElementChild);
+      if(r.updated) showToast('Updated with newer data from another phone.');
+      else if(r.remote_newer && !s.remote_newer) showToast('This phone has old data. Tap "Old data" at the top before you sell.', 'warning');
+    }
+  }catch(e){ /* offline or GitHub down: shown in Settings, checked again next time */ }
+  try{ await Sync.autoDaily(); }catch(e){}
+  checking = false;
+  updateBadges();
 }
 document.addEventListener('visibilitychange', () => {
   if(document.hidden){ hiddenAt = Date.now(); return; }
@@ -1489,7 +1505,7 @@ document.addEventListener('visibilitychange', () => {
   hiddenAt = 0;
   runAutoDaily(); updateBadges();
 });
-window.addEventListener('online', updateBadges);
+window.addEventListener('online', () => { updateBadges(); runAutoDaily(); });
 window.addEventListener('offline', updateBadges);
 // Sync restored / downloaded data: every module reloads from Server on open, so only refresh what Settings shows
 window.addEventListener('ho:data-replaced', () => {

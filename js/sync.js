@@ -161,12 +161,15 @@
       if (text == null) throw fail('Nothing on GitHub yet — upload from the phone that has the data first.');
       const obj = parseRemote(text);
       await snap('before-download');
-      const rev = obj.meta.rev || 0;
-      obj.meta = { ...obj.meta, synced_rev: rev, remote_rev: rev, last_auto_backup: Store.state.meta.last_auto_backup || '' };
-      await Store.importData(obj, { keepDevice: true });
-      setInfo({ last_sync_at: localIso(), remote_newer: false });
-      return { ok: true, rev };
+      return { ok: true, rev: await loadRemote(obj) };
     });
+  }
+  async function loadRemote(obj) {
+    const rev = obj.meta.rev || 0;
+    obj.meta = { ...obj.meta, synced_rev: rev, remote_rev: rev, last_auto_backup: Store.state.meta.last_auto_backup || '' };
+    await Store.importData(obj, { keepDevice: true });
+    setInfo({ last_sync_at: localIso(), remote_newer: false });
+    return rev;
   }
 
   /* ---- HO <-> branch link: one private repo, each side writes ONLY its own file (see LINK_SPEC.md).
@@ -250,13 +253,23 @@
     return syncing;
   }
 
-  // Background check for the "Remote is newer" badge.
-  async function checkRemote() {
+  // Background check for the "Old data" badge. When canReplace() allows it and this phone has nothing unsynced,
+  // the newer copy is loaded at once (after a snapshot) -> updated: true.
+  async function checkRemote(canReplace = () => false) {
     return track(async () => {
-      const remote = await getFile(DATA);
-      const newer = !!remote && (parseRemote(remote.text).meta.rev || 0) > (Store.state.meta.remote_rev || 0);
-      setInfo({ remote_newer: newer });
-      return { exists: !!remote, remote_newer: newer };
+      const remote = await getFile(DATA), obj = remote && parseRemote(remote.text);
+      const newer = () => !!obj && (obj.meta.rev || 0) > (Store.state.meta.remote_rev || 0);
+      const safe = () => newer() && Store.state.meta.rev <= Store.state.meta.synced_rev && !syncing && canReplace();
+      if (safe()) {
+        await snap('before-download');
+        if (safe()) {   // still nothing typed, saved or syncing since the snapshot
+          await loadRemote(obj);
+          emit('data-replaced');
+          return { exists: true, remote_newer: false, updated: true };
+        }
+      }
+      setInfo({ remote_newer: newer() });
+      return { exists: !!remote, remote_newer: newer(), updated: false };
     });
   }
 
@@ -307,6 +320,8 @@
     if (!configured() || !online()) return { ran: true, uploaded: false };
     const path = `backups/${localIso(now).slice(0, 10)}.json`;
     try {
+      // An old copy must not overwrite the day's good backup.
+      if ((await checkRemote()).remote_newer) return { ran: true, uploaded: false, stale: true };
       const f = await gh('GET', path); // same day → overwrite, needs the sha
       await putFile(path, JSON.stringify(Store.exportData()), f && f.sha, `Daily backup ${path.slice(8, 18)}`);
       setInfo({ last_error: '' });
