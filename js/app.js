@@ -1431,7 +1431,7 @@ function updateBadges(){
   box.innerHTML = (off ? '<span class="status-pill pill-sold">Offline</span>' : '') +
     (syncBusy ? `<span class="status-pill pill-reserved badge-in">${icon('refresh','spin')}Syncing</span>`
     : syncedFlash ? `<span class="status-pill pill-passed badge-in">✓ Synced</span>`
-    : old ? `<button onclick="pullSync()" class="status-pill pill-failed badge-in" style="white-space:nowrap" title="Another phone saved newer data: tap to sync">${icon('refresh','w-3 h-3')} Old data</button>`
+    : old ? `<button onclick="pullSync()" class="status-pill pill-failed badge-in" title="Another phone saved newer data: tap to sync">${icon('refresh','w-3 h-3')} Old data</button>`
     : uns ? `<button onclick="pullSync()" class="status-pill pill-pending badge-in" title="Changes not on GitHub yet: tap to sync"><span class="pulse-dot">●</span> Sync</button>`
     : (window.Sync && Sync.status && Sync.status().configured && !off) ? `<button onclick="pullSync()" class="status-pill pill-passed badge-in" title="Sync with GitHub">${icon('refresh','w-3 h-3')} Sync</button>` : '');
 }
