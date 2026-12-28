@@ -178,9 +178,8 @@
   const linkCfg = () => (globalThis.Server && Server.link) || null;
   const linkRepo = () => settings().link_repo || 'prestige-link';
   const linkReady = () => !!(linkCfg() && configured());
-  async function linkStep() {
+  async function linkRead() {
     const L = linkCfg(), repo = linkRepo();
-    if (!L) return { notes: [] };
     const peer = await getFile(L.peer, repo);
     let notes = [];
     if (peer) {
@@ -188,15 +187,19 @@
       try { obj = JSON.parse(peer.text); } catch { throw fail(`${L.peer} in ${repo} is not valid JSON.`); }
       notes = (await L.apply(obj)) || [];
     }
+    return notes;
+  }
+  async function linkWrite() {
+    const L = linkCfg(), repo = linkRepo();
     const body = L.build(), mine = await getFile(L.own, repo);
     const same = t => { try { const o = JSON.parse(t); delete o.updated_at; return JSON.stringify(o) === JSON.stringify(body); } catch { return false; } };
     if (!mine || !same(mine.text))
       await putFile(L.own, JSON.stringify({ ...body, updated_at: localIso() }), mine && mine.sha, `${L.own} from phone ${devShort()}`, repo);
     setInfo({ last_link_at: localIso() });
-    return { notes };
   }
 
-  /** One Sync: own data, then the link, then upload whatever changed.
+  /** One Sync: own data, read the link, upload whatever changed, then write our link file: last, so a phone whose
+      own data can't reach GitHub (half set up, or out of date) never sends its account to the other app.
       choice: when BOTH this phone and GitHub changed -> 'github' (keep GitHub's) or 'phone' (keep this phone's).
       Without a choice in that case it returns {needsChoice, changes} and changes nothing. */
   async function sync({ choice } = {}) {
@@ -213,11 +216,12 @@
         await Store.snapshots.prune(KEEP);
         await Store.tx(d => { d.meta.remote_rev = rrev; });                   // lets upload() overwrite GitHub's copy
       }
-      let link = { notes: [] };
-      if (linkCfg()) { try { link = await linkStep(); } catch (e) { link = { notes: [], error: e.message }; } }
+      const link = { notes: [], error: '' };
+      if (linkCfg()) { try { link.notes = await linkRead(); } catch (e) { link.error = e.message; } }
       if (Store.state.meta.rev > Store.state.meta.synced_rev) { await upload(); uploaded = true; }
-      setInfo({ last_sync_at: localIso(), remote_newer: false, link_error: link.error || '' });
-      return { ok: true, downloaded, uploaded, notes: link.notes, link_error: link.error || '' };
+      if (linkCfg() && !link.error) { try { await linkWrite(); } catch (e) { link.error = e.message; } }
+      setInfo({ last_sync_at: localIso(), remote_newer: false, link_error: link.error });
+      return { ok: true, downloaded, uploaded, notes: link.notes, link_error: link.error };
     });
   }
 
